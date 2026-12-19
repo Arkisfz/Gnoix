@@ -97,15 +97,53 @@ static void AGGoDesktop(void) {
     }
 }
 
+static void AGTerminateTask(NSDictionary *task) {
+    id bridge = AGBridge();
+    SEL sel = NSSelectorFromString(@"terminateSessionWithDataUUID:");
+    NSString *uuid = task[@"container"] ?: task[@"token"] ?: @"";
+    if (bridge && uuid.length && [bridge respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [bridge performSelector:sel withObject:uuid];
+#pragma clang diagnostic pop
+    }
+}
+
+static void AGTerminateAll(void) {
+    id bridge = AGBridge();
+    SEL sel = NSSelectorFromString(@"terminateAllSessions");
+    if (bridge && [bridge respondsToSelector:sel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [bridge performSelector:sel];
+#pragma clang diagnostic pop
+        return;
+    }
+    for (NSDictionary *task in AGRunningTasks()) AGTerminateTask(task);
+}
+
+// Settings (persisted): edge 0=left 1=right, zone 0=lower third 1=lower quarter, radius.
+static BOOL AGRightEdge(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureRightEdge"]; }
+static BOOL AGQuarterZone(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureQuarterZone"]; }
+static CGFloat AGRadius(void) {
+    double v = [[NSUserDefaults standardUserDefaults] doubleForKey:@"ArcGestureRadius"];
+    return v >= 140 && v <= 260 ? (CGFloat)v : 190.0;
+}
+
 #pragma mark - Arc overlay
 
-static const CGFloat AGArcRadius = 190.0;
+static CGFloat AGArcRadiusValue()Value(void) { return AGRadius(); }
 static const CGFloat AGDesktopExtra = 52.0; // beyond radius+this = desktop
 static const CGFloat AGIconSize = 56.0;
 
 @interface AGArcOverlayView : UIView
 @property (nonatomic, assign) CGPoint centerPoint;
 @property (nonatomic, assign) BOOL desktopHighlighted;
+@property (nonatomic, strong) NSTimer *holdTimer;
+@property (nonatomic, strong) NSTimer *stillTimer;
+@property (nonatomic, assign) BOOL holdArmed; // held icon 0.5s: release closes
+@property (nonatomic, assign) CGPoint lastPoint;
+@property (nonatomic, strong) UIView *panel;
 @end
 
 @implementation AGArcOverlayView
@@ -125,16 +163,18 @@ static const CGFloat AGIconSize = 56.0;
         : [[UIColor systemYellowColor] colorWithAlphaComponent:0.75];
     CGContextSetStrokeColorWithColor(ctx, color.CGColor);
     CGContextSetLineWidth(ctx, self.desktopHighlighted ? 4.0 : 2.5);
-    CGFloat a0 = -1.25, a1 = 1.25; // radians around +x axis
+    CGFloat dir = AGRightEdge() ? -1 : 1;
+    CGFloat a0 = AGRightEdge() ? M_PI - 1.25 : -1.25;
+    CGFloat a1 = AGRightEdge() ? M_PI + 1.25 : 1.25;
     CGContextAddArc(ctx, self.centerPoint.x, self.centerPoint.y,
-                    AGArcRadius + AGDesktopExtra * 0.5, a0, a1, 0);
+                    AGArcRadiusValue() + AGDesktopExtra * 0.5, a0, a1, 0);
     CGContextStrokePath(ctx);
     if (self.desktopHighlighted) {
         NSString *label = @"桌面";
         NSDictionary *attrs = @{NSFontAttributeName: [UIFont boldSystemFontOfSize:17],
                                 NSForegroundColorAttributeName: [UIColor systemYellowColor]};
         CGSize size = [label sizeWithAttributes:attrs];
-        [label drawAtPoint:CGPointMake(self.centerPoint.x + AGArcRadius + AGDesktopExtra - size.width,
+        [label drawAtPoint:CGPointMake(self.centerPoint.x + dir * (AGArcRadiusValue() + AGDesktopExtra) - (dir > 0 ? size.width : 0),
                                        self.centerPoint.y - size.height / 2)
             withAttributes:attrs];
     }
@@ -157,6 +197,11 @@ static const CGFloat AGIconSize = 56.0;
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) NSInteger highlightedIndex;
 @property (nonatomic, assign) BOOL desktopHighlighted;
+@property (nonatomic, strong) NSTimer *holdTimer;
+@property (nonatomic, strong) NSTimer *stillTimer;
+@property (nonatomic, assign) BOOL holdArmed; // held icon 0.5s: release closes
+@property (nonatomic, assign) CGPoint lastPoint;
+@property (nonatomic, strong) UIView *panel;
 @end
 
 @implementation LCSwitcher
@@ -227,9 +272,12 @@ static const CGFloat AGIconSize = 56.0;
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
     UIWindow *window = gr.view.window ?: [self keyWindow];
     if (!window) return NO;
+    if (self.panel) return NO;
     CGPoint p = [touch locationInView:window];
-    if (p.x > 24.0) return NO;
-    if (p.y < window.bounds.size.height * (2.0 / 3.0)) return NO;
+    if (AGRightEdge()) { if (p.x < window.bounds.size.width - 24.0) return NO; }
+    else if (p.x > 24.0) return NO;
+    CGFloat frac = AGQuarterZone() ? 0.75 : (2.0 / 3.0);
+    if (p.y < window.bounds.size.height * frac) return NO;
     return YES;
 }
 
@@ -243,8 +291,9 @@ static const CGFloat AGIconSize = 56.0;
 - (CGPoint)iconCenterForIndex:(NSInteger)i count:(NSInteger)count {
     CGFloat spread = count > 1 ? 2.1 : 0.0; // total radians
     CGFloat angle = count > 1 ? (-spread / 2 + spread * i / (count - 1)) : 0;
-    return CGPointMake(self.startPoint.x + AGArcRadius * cos(angle),
-                       self.startPoint.y + AGArcRadius * sin(angle));
+    CGFloat dir = AGRightEdge() ? -1 : 1;
+    return CGPointMake(self.startPoint.x + dir * AGArcRadiusValue() * cos(angle),
+                       self.startPoint.y + AGArcRadiusValue() * sin(angle));
 }
 
 - (void)showArcInWindow:(UIWindow *)window {
@@ -290,6 +339,9 @@ static const CGFloat AGIconSize = 56.0;
 }
 
 - (void)hideArc {
+    [self.holdTimer invalidate]; self.holdTimer = nil;
+    [self.stillTimer invalidate]; self.stillTimer = nil;
+    self.holdArmed = NO;
     [self.overlay removeFromSuperview];
     self.overlay = nil;
     self.iconViews = [NSMutableArray array];
@@ -299,7 +351,7 @@ static const CGFloat AGIconSize = 56.0;
 
 - (void)updateHighlightForPoint:(CGPoint)p {
     CGFloat dist = hypot(p.x - self.startPoint.x, p.y - self.startPoint.y);
-    BOOL desktop = dist > AGArcRadius + AGDesktopExtra;
+    BOOL desktop = dist > AGArcRadiusValue() + AGDesktopExtra;
     NSInteger best = -1;
     CGFloat bestDist = 52.0;
     if (!desktop) {
@@ -327,8 +379,182 @@ static const CGFloat AGIconSize = 56.0;
                 initWithStyle:UIImpactFeedbackStyleLight];
             [haptic impactOccurred];
         }
+        // Moving off an icon cancels hold-to-close; landing arms it.
+        for (UIView *icon in self.iconViews) [[icon viewWithTag:99] removeFromSuperview];
+        [self armHoldTimer];
     }
 }
+
+#pragma mark Hold-to-close / still-to-expand
+
+- (void)armHoldTimer {
+    [self.holdTimer invalidate];
+    self.holdArmed = NO;
+    if (self.highlightedIndex < 0) return;
+    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self
+        selector:@selector(holdTimerFired) userInfo:nil repeats:NO];
+}
+- (void)holdTimerFired {
+    if (self.highlightedIndex < 0) return;
+    self.holdArmed = YES;
+    UIView *icon = self.iconViews[self.highlightedIndex];
+    icon.layer.borderColor = [UIColor systemRedColor].CGColor;
+    icon.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.85];
+    UILabel *x = [[UILabel alloc] initWithFrame:icon.bounds];
+    x.text = @"✕"; x.textAlignment = NSTextAlignmentCenter;
+    x.textColor = UIColor.whiteColor; x.font = [UIFont boldSystemFontOfSize:28];
+    x.tag = 99;
+    [icon addSubview:x];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+}
+- (void)armStillTimer {
+    [self.stillTimer invalidate];
+    self.stillTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:self
+        selector:@selector(stillTimerFired) userInfo:nil repeats:NO];
+}
+- (void)stillTimerFired {
+    // Finger stopped inside arc, not on an icon: expand to list panel.
+    if (self.highlightedIndex >= 0 || self.desktopHighlighted || self.panel) return;
+    CGFloat dist = hypot(self.lastPoint.x - self.startPoint.x, self.lastPoint.y - self.startPoint.y);
+    if (dist < 40) return;
+    [self showPanel];
+}
+
+#pragma mark List / settings panel
+
+- (UIButton *)panelButton:(NSString *)title tag:(NSInteger)tag {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:16];
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    b.layer.cornerRadius = 12;
+    b.tag = tag;
+    return b;
+}
+- (void)showPanel {
+    UIWindow *window = [self keyWindow];
+    if (!window || self.panel) return;
+    [self.holdTimer invalidate]; [self.stillTimer invalidate];
+    UIView *dim = [[UIView alloc] initWithFrame:window.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(panelDimTapped:)]];
+    CGFloat w = MIN(320, window.bounds.size.width - 48);
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
+        (window.bounds.size.width - w) / 2, window.bounds.size.height * 0.22, w, 10)];
+    card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.97];
+    card.layer.cornerRadius = 20;
+    [dim addSubview:card];
+    CGFloat y = 14;
+    for (NSInteger i = 0; i < (NSInteger)self.tasks.count; i++) {
+        NSDictionary *task = self.tasks[i];
+        NSString *name = task[@"bundle"] ?: task[@"container"] ?: @"应用";
+        UIButton *row = [self panelButton:name tag:i];
+        row.frame = CGRectMake(14, y, w - 28, 48);
+        row.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        row.titleEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 0);
+        [row addTarget:self action:@selector(panelRowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self action:@selector(panelRowLongPressed:)];
+        [row addGestureRecognizer:lp];
+        [card addSubview:row];
+        y += 56;
+    }
+    if (self.tasks.count == 0) {
+        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(14, y, w - 28, 40)];
+        empty.text = @"没有已打开的应用"; empty.textColor = UIColor.lightGrayColor;
+        empty.textAlignment = NSTextAlignmentCenter;
+        [card addSubview:empty]; y += 48;
+    }
+    y += 6;
+    NSArray *titles = @[@"主页", @"关闭全部", @"设置"];
+    CGFloat bw = (w - 28 - 16) / 3;
+    for (NSInteger i = 0; i < 3; i++) {
+        UIButton *b = [self panelButton:titles[i] tag:100 + i];
+        b.frame = CGRectMake(14 + i * (bw + 8), y, bw, 46);
+        [b addTarget:self action:@selector(panelBottomTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:b];
+    }
+    y += 60;
+    CGRect f = card.frame; f.size.height = y; card.frame = f;
+    [window addSubview:dim];
+    self.panel = dim;
+}
+- (void)panelDimTapped:(UITapGestureRecognizer *)gr {
+    UIView *card = gr.view.subviews.firstObject;
+    if (!CGRectContainsPoint(card.frame, [gr locationInView:gr.view])) [self dismissPanel];
+}
+- (void)dismissPanel {
+    [self.panel removeFromSuperview];
+    self.panel = nil;
+    [self hideArc];
+}
+- (void)panelRowTapped:(UIButton *)sender {
+    NSDictionary *task = self.tasks[sender.tag];
+    [self dismissPanel];
+    AGSwitchToTask(task);
+}
+- (void)panelRowLongPressed:(UILongPressGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateBegan) return;
+    NSDictionary *task = self.tasks[gr.view.tag];
+    AGTerminateTask(task);
+    [self dismissPanel];
+}
+- (void)panelBottomTapped:(UIButton *)sender {
+    if (sender.tag == 100) { [self dismissPanel]; AGGoDesktop(); }
+    else if (sender.tag == 101) { [self dismissPanel]; AGTerminateAll(); }
+    else [self showSettings];
+}
+- (void)showSettings {
+    UIWindow *window = [self keyWindow];
+    [self.panel removeFromSuperview]; self.panel = nil;
+    UIView *dim = [[UIView alloc] initWithFrame:window.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
+    [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(panelDimTapped:)]];
+    CGFloat w = MIN(320, window.bounds.size.width - 48);
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
+        (window.bounds.size.width - w) / 2, window.bounds.size.height * 0.3, w, 252)];
+    card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.97];
+    card.layer.cornerRadius = 20;
+    [dim addSubview:card];
+    NSArray *labels = @[@"右边缘手势（关=左手）", @"下 1/4 区域（关=下 1/3）"];
+    NSArray *keys = @[@"ArcGestureRightEdge", @"ArcGestureQuarterZone"];
+    for (NSInteger i = 0; i < 2; i++) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(18, 22 + i * 56, w - 90, 32)];
+        l.text = labels[i]; l.textColor = UIColor.whiteColor; l.font = [UIFont systemFontOfSize:15];
+        [card addSubview:l];
+        UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(w - 70, 20 + i * 56, 52, 32)];
+        sw.on = [[NSUserDefaults standardUserDefaults] boolForKey:keys[i]];
+        sw.tag = i;
+        [sw addTarget:self action:@selector(settingSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        [card addSubview:sw];
+    }
+    UILabel *rl = [[UILabel alloc] initWithFrame:CGRectMake(18, 140, w - 36, 28)];
+    rl.text = [NSString stringWithFormat:@"弧形半径 %.0f", AGRadius()];
+    rl.textColor = UIColor.whiteColor; rl.font = [UIFont systemFontOfSize:15]; rl.tag = 50;
+    [card addSubview:rl];
+    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(18, 172, w - 36, 32)];
+    slider.minimumValue = 140; slider.maximumValue = 260; slider.value = AGRadius();
+    [slider addTarget:self action:@selector(radiusChanged:) forControlEvents:UIControlEventValueChanged];
+    [card addSubview:slider];
+    UIButton *done = [self panelButton:@"完成" tag:0];
+    done.frame = CGRectMake(14, 212, w - 28, 0); // height set below
+    done.frame = CGRectMake(14, 208, w - 28, 36);
+    [done addTarget:self action:@selector(dismissPanel) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:done];
+    [window addSubview:dim];
+    self.panel = dim;
+}
+- (void)settingSwitchChanged:(UISwitch *)sw {
+    NSString *key = sw.tag == 0 ? @"ArcGestureRightEdge" : @"ArcGestureQuarterZone";
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:key];
+}
+- (void)radiusChanged:(UISlider *)slider {
+    [[NSUserDefaults standardUserDefaults] setDouble:slider.value forKey:@"ArcGestureRadius"];
+    UILabel *l = [slider.superview viewWithTag:50];
+    l.text = [NSString stringWithFormat:@"弧形半径 %.0f", slider.value];
+}
+
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
     UIWindow *window = pan.view.window ?: [self keyWindow];
@@ -336,29 +562,39 @@ static const CGFloat AGIconSize = 56.0;
     CGPoint p = [pan locationInView:window];
     switch (pan.state) {
         case UIGestureRecognizerStateBegan: {
-            self.startPoint = CGPointMake(0, p.y);
+            self.startPoint = CGPointMake(AGRightEdge() ? window.bounds.size.width : 0, p.y);
+            self.lastPoint = p;
             [self showArcInWindow:window];
             [self updateHighlightForPoint:p];
+            [self armStillTimer];
             break;
         }
         case UIGestureRecognizerStateChanged:
+            if (hypot(p.x - self.lastPoint.x, p.y - self.lastPoint.y) > 8) {
+                self.lastPoint = p;
+                [self armStillTimer];
+            }
             [self updateHighlightForPoint:p];
             break;
         case UIGestureRecognizerStateEnded: {
+            if (self.panel) break; // expanded list stays for tapping
             BOOL desktop = self.desktopHighlighted;
+            BOOL close = self.holdArmed;
             NSInteger idx = self.highlightedIndex;
             NSDictionary *task = (idx >= 0 && idx < (NSInteger)self.tasks.count)
                 ? self.tasks[idx] : nil;
             [self hideArc];
             if (desktop) {
                 AGGoDesktop();
+            } else if (task && close) {
+                AGTerminateTask(task);
             } else if (task) {
                 AGSwitchToTask(task);
             }
             break;
         }
         default:
-            [self hideArc];
+            if (!self.panel) [self hideArc];
             break;
     }
 }
