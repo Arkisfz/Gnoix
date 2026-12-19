@@ -1,6 +1,6 @@
 // ArcGesturePlugin.m
 // Gesture-only sidebar plugin for Gnoix (replaces built-in LCSwitcher).
-// No floating bead: left-edge swipe (lower 1/3, left-handed) opens an
+// No floating bead: left-edge swipe (lower 1/4 default, left-handed) opens an
 // arc menu of running apps; slide to an icon and release to switch,
 // slide beyond the yellow arc and release to go desktop/home,
 // release inside the arc to cancel.
@@ -124,7 +124,12 @@ static void AGTerminateAll(void) {
 
 // Settings (persisted): edge 0=left 1=right, zone 0=lower third 1=lower quarter, radius.
 static BOOL AGRightEdge(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureRightEdge"]; }
-static BOOL AGQuarterZone(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureQuarterZone"]; }
+static BOOL AGQuarterZone(void) {
+    // Zoe: default trigger zone is lower 1/4 (left edge); only an
+    // explicit settings change to lower-third turns this off.
+    id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"ArcGestureQuarterZone"];
+    return v == nil ? YES : [v boolValue];
+}
 static CGFloat AGRadius(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:@"ArcGestureRadius"];
     return v >= 140 && v <= 260 ? (CGFloat)v : 190.0;
@@ -267,7 +272,7 @@ static const CGFloat AGIconSize = 56.0;
     NSLog(@"[ArcGesture] installed on key window %@", window);
 }
 
-#pragma mark Gesture gating: left physical edge, lower 1/3 (left-handed)
+#pragma mark Gesture gating: left physical edge, lower 1/4 default (left-handed)
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch {
     UIWindow *window = gr.view.window ?: [self keyWindow];
@@ -524,7 +529,8 @@ static const CGFloat AGIconSize = 56.0;
         l.text = labels[i]; l.textColor = UIColor.whiteColor; l.font = [UIFont systemFontOfSize:15];
         [card addSubview:l];
         UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(w - 70, 20 + i * 56, 52, 32)];
-        sw.on = [[NSUserDefaults standardUserDefaults] boolForKey:keys[i]];
+        sw.on = (i == 1) ? AGQuarterZone()
+                         : [[NSUserDefaults standardUserDefaults] boolForKey:keys[i]];
         sw.tag = i;
         [sw addTarget:self action:@selector(settingSwitchChanged:) forControlEvents:UIControlEventValueChanged];
         [card addSubview:sw];
