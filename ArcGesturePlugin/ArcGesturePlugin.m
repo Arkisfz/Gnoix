@@ -10,6 +10,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <math.h>
 
 #pragma mark - Bridge (runtime lookup)
@@ -137,7 +138,7 @@ static CGFloat AGRadius(void) {
 
 #pragma mark - Arc overlay
 
-static CGFloat AGArcRadiusValue()Value(void) { return AGRadius(); }
+static CGFloat AGArcRadiusValue(void) { return AGRadius(); }
 static const CGFloat AGDesktopExtra = 52.0; // beyond radius+this = desktop
 static const CGFloat AGIconSize = 56.0;
 
