@@ -1,0 +1,22 @@
+name: Build ArcGesture Plugin
+on:
+  push:
+    branches: [arc-gesture-plugin]
+    paths:
+      - 'ArcGesturePlugin/**'
+      - '.github/workflows/arc-plugin.yml'
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -dynamiclib -arch arm64 -miphoneos-version-min=15.0 -isysroot "$SDK" -fobjc-arc -framework UIKit -framework Foundation -install_name @rpath/ArcGesture.dylib -o ArcGesture.dylib ArcGesturePlugin/ArcGesturePlugin.m
+          file ArcGesture.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ArcGesture
+          path: ArcGesture.dylib
