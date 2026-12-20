@@ -234,8 +234,8 @@ static const CGFloat AGDesktopExtra = 40.0; // beyond radius+this = desktop
     // No "desktop" text.
     CGFloat dir = AGRightEdge() ? -1 : 1;
     CGFloat rr = AGArcRadiusValue() + 38.0;
-    CGFloat alpha = self.desktopHighlighted ? 0.6 : 0.18;
-    CGFloat dotR = self.desktopHighlighted ? 3.0 : 2.0;
+    CGFloat alpha = self.desktopHighlighted ? 0.35 : 0.08;
+    CGFloat dotR = self.desktopHighlighted ? 2.5 : 1.5;
     CGContextSetFillColorWithColor(ctx,
         [[UIColor systemYellowColor] colorWithAlphaComponent:alpha].CGColor);
     for (CGFloat a = -1.15; a <= 1.151; a += 0.16) {
