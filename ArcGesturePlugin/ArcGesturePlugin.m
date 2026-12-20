@@ -171,9 +171,16 @@ static BOOL AGQuarterZone(void) {
     return v == nil ? YES : [v boolValue];
 }
 static BOOL AGShowNames(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureShowNames"]; }
+// Original LCOrbitWheel parameters (read from Zoe's LCFloatingMenu
+// dylib, 2026-12-20): radius = min(screenWidth * 0.27, 118).
 static CGFloat AGRadius(void) {
-    double v = [[NSUserDefaults standardUserDefaults] doubleForKey:@"ArcGestureRadius"];
-    return v >= 120 && v <= 260 ? (CGFloat)v : 150.0;
+    return MIN(UIScreen.mainScreen.bounds.size.width * 0.27, 118.0);
+}
+static CGFloat AGIconSizeForCount(NSInteger count) {
+    if (count > 8) return 30.0;
+    if (count == 8) return 32.0;
+    if (count > 5) return 40.0;
+    return 44.0;
 }
 
 // Diagnostic log (Zoe asked for it 2026-12-20): Documents/ArcGesture.log,
@@ -200,14 +207,13 @@ static void AGLog(NSString *fmt, ...) {
 
 static CGFloat AGArcRadiusValue(void) { return AGRadius(); }
 static const CGFloat AGDesktopExtra = 40.0; // beyond radius+this = desktop
-static const CGFloat AGIconSize = 56.0;
 
 @interface AGArcOverlayView : UIView
 @property (nonatomic, assign) CGPoint centerPoint;
 @property (nonatomic, assign) BOOL desktopHighlighted;
 @property (nonatomic, strong) NSTimer *holdTimer;
 @property (nonatomic, strong) NSTimer *stillTimer;
-@property (nonatomic, assign) BOOL holdArmed; // held icon 0.5s: release closes
+@property (nonatomic, assign) BOOL holdArmed; // held icon 0.8s: release closes
 @property (nonatomic, assign) CGPoint lastPoint;
 @property (nonatomic, strong) UIView *panel;
 @end
@@ -282,7 +288,7 @@ static const CGFloat AGIconSize = 56.0;
 @property (nonatomic, assign) BOOL desktopHighlighted;
 @property (nonatomic, strong) NSTimer *holdTimer;
 @property (nonatomic, strong) NSTimer *stillTimer;
-@property (nonatomic, assign) BOOL holdArmed; // held icon 0.5s: release closes
+@property (nonatomic, assign) BOOL holdArmed; // held icon 0.8s: release closes
 @property (nonatomic, assign) CGPoint lastPoint;
 @property (nonatomic, strong) UIView *panel;
 @property (nonatomic, strong) AGCaptureWindow *captureWindow;
@@ -404,8 +410,22 @@ static const CGFloat AGIconSize = 56.0;
 #pragma mark Arc menu
 
 - (CGPoint)iconCenterForIndex:(NSInteger)i count:(NSInteger)count {
-    CGFloat spread = count > 1 ? 2.1 : 0.0; // total radians
-    CGFloat angle = count > 1 ? (-spread / 2 + spread * i / (count - 1)) : 0;
+    // Original angleForOrdinal:count: — arc spacing (iconSize+26),
+    // half-angle capped by room above/below the centre.
+    CGFloat angle = 0;
+    if (count > 1) {
+        CGFloat room = MIN(self.startPoint.y,
+            UIScreen.mainScreen.bounds.size.height - self.startPoint.y);
+        CGFloat halfAngle;
+        if (room >= 240) halfAngle = 1.33;
+        else {
+            halfAngle = MIN((room - 44.0) / MAX(room, 1.0), 0.55);
+            halfAngle = MIN(halfAngle * 1.33, 0.55);
+        }
+        CGFloat step = (AGIconSizeForCount(count) + 26.0) / MAX(AGArcRadiusValue(), 1.0);
+        CGFloat half = MIN(halfAngle, step * (count - 1) / 2);
+        angle = -half + 2 * half * i / (count - 1);
+    }
     CGFloat dir = AGRightEdge() ? -1 : 1;
     return CGPointMake(self.startPoint.x + dir * AGArcRadiusValue() * cos(angle),
                        self.startPoint.y + AGArcRadiusValue() * sin(angle));
@@ -424,13 +444,15 @@ static const CGFloat AGIconSize = 56.0;
     for (NSInteger i = 0; i < count; i++) {
         NSDictionary *task = self.tasks[i];
         CGPoint c = [self iconCenterForIndex:i count:count];
+        CGFloat size = AGIconSizeForCount(count);
         UIView *icon = [[UIView alloc] initWithFrame:CGRectMake(
-            c.x - AGIconSize / 2, c.y - AGIconSize / 2, AGIconSize, AGIconSize)];
-        icon.layer.cornerRadius = AGIconSize / 2;
+            c.x - size / 2, c.y - size / 2, size, size)];
+        icon.layer.cornerRadius = size * 0.24;
+        icon.layer.cornerCurve = kCACornerCurveContinuous;
         icon.clipsToBounds = YES;
         icon.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
-        icon.layer.borderWidth = 1.0;
-        icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        icon.alpha = 0;
+        icon.transform = CGAffineTransformMakeScale(0.6, 0.6);
         UIImage *snap = AGAppIcon(task);
         if (snap) {
             UIImageView *iv = [[UIImageView alloc] initWithImage:snap];
@@ -444,14 +466,14 @@ static const CGFloat AGIconSize = 56.0;
             label.text = letter;
             label.textAlignment = NSTextAlignmentCenter;
             label.textColor = UIColor.whiteColor;
-            label.font = [UIFont boldSystemFontOfSize:24];
+            label.font = [UIFont boldSystemFontOfSize:20];
             [icon addSubview:label];
         }
         [overlay addSubview:icon];
         [self.iconViews addObject:icon];
         if (AGShowNames()) {
             UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(
-                c.x - 44, c.y + AGIconSize / 2 + 2, 88, 16)];
+                c.x - 44, c.y + size / 2 + 2, 88, 16)];
             nameLabel.text = task[@"bundle"] ?: @"";
             nameLabel.textAlignment = NSTextAlignmentCenter;
             nameLabel.textColor = [UIColor colorWithWhite:1 alpha:0.85];
@@ -459,8 +481,16 @@ static const CGFloat AGIconSize = 56.0;
             [overlay addSubview:nameLabel];
         }
     }
-    overlay.alpha = 0;
-    [UIView animateWithDuration:0.15 animations:^{ overlay.alpha = 1; }];
+    // Original animateIn: each icon springs from 0.6 scale, staggered.
+    [self.iconViews enumerateObjectsUsingBlock:^(UIView *icon, NSUInteger idx, BOOL *stop) {
+        [UIView animateWithDuration:0.34 delay:idx * 0.018
+             usingSpringWithDamping:0.62 initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            icon.transform = CGAffineTransformIdentity;
+            icon.alpha = 1;
+        } completion:nil];
+    }];
 }
 
 - (void)hideArc {
@@ -494,14 +524,15 @@ static const CGFloat AGIconSize = 56.0;
         for (NSInteger i = 0; i < (NSInteger)self.iconViews.count; i++) {
             UIView *icon = self.iconViews[i];
             BOOL on = (i == best);
-            // Zoe: the icon under the finger grows a little.
-            [UIView animateWithDuration:0.15 animations:^{
-                icon.transform = on ? CGAffineTransformMakeScale(1.2, 1.2)
+            // Original reflectHover: 1.5x over 0.16s with shadow.
+            icon.layer.shadowColor = UIColor.blackColor.CGColor;
+            icon.layer.shadowOffset = CGSizeMake(0, 5);
+            [UIView animateWithDuration:0.16 animations:^{
+                icon.transform = on ? CGAffineTransformMakeScale(1.5, 1.5)
                                     : CGAffineTransformIdentity;
+                icon.layer.shadowOpacity = on ? 0.32 : 0;
+                icon.layer.shadowRadius = on ? 10 : 0;
             }];
-            icon.layer.borderColor = on ? [UIColor systemYellowColor].CGColor
-                                        : [UIColor colorWithWhite:1 alpha:0.35].CGColor;
-            icon.layer.borderWidth = on ? 2.5 : 1.0;
         }
         if (best >= 0 || desktop) {
             UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc]
@@ -520,7 +551,7 @@ static const CGFloat AGIconSize = 56.0;
     [self.holdTimer invalidate];
     self.holdArmed = NO;
     if (self.highlightedIndex < 0) return;
-    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 target:self
+    self.holdTimer = [NSTimer scheduledTimerWithTimeInterval:0.8 target:self
         selector:@selector(holdTimerFired) userInfo:nil repeats:NO];
 }
 - (void)holdTimerFired {
@@ -644,7 +675,7 @@ static const CGFloat AGIconSize = 56.0;
     [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(panelDimTapped:)]];
     CGFloat w = MIN(320, window.bounds.size.width - 48);
     UIView *card = [[UIView alloc] initWithFrame:CGRectMake(
-        (window.bounds.size.width - w) / 2, window.bounds.size.height * 0.3, w, 308)];
+        (window.bounds.size.width - w) / 2, window.bounds.size.height * 0.3, w, 246)];
     card.backgroundColor = [UIColor colorWithWhite:0.14 alpha:0.97];
     card.layer.cornerRadius = 20;
     [dim addSubview:card];
@@ -661,16 +692,8 @@ static const CGFloat AGIconSize = 56.0;
         [sw addTarget:self action:@selector(settingSwitchChanged:) forControlEvents:UIControlEventValueChanged];
         [card addSubview:sw];
     }
-    UILabel *rl = [[UILabel alloc] initWithFrame:CGRectMake(18, 196, w - 36, 28)];
-    rl.text = [NSString stringWithFormat:@"弧形半径 %.0f", AGRadius()];
-    rl.textColor = UIColor.whiteColor; rl.font = [UIFont systemFontOfSize:15]; rl.tag = 50;
-    [card addSubview:rl];
-    UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(18, 228, w - 36, 32)];
-    slider.minimumValue = 120; slider.maximumValue = 260; slider.value = AGRadius();
-    [slider addTarget:self action:@selector(radiusChanged:) forControlEvents:UIControlEventValueChanged];
-    [card addSubview:slider];
     UIButton *done = [self panelButton:@"完成" tag:0];
-    done.frame = CGRectMake(14, 264, w - 28, 36);
+    done.frame = CGRectMake(14, 196, w - 28, 36);
     [done addTarget:self action:@selector(dismissPanel) forControlEvents:UIControlEventTouchUpInside];
     [card addSubview:done];
     [window addSubview:dim];
@@ -680,11 +703,6 @@ static const CGFloat AGIconSize = 56.0;
     NSString *key = @[@"ArcGestureRightEdge", @"ArcGestureQuarterZone", @"ArcGestureShowNames"][sw.tag];
     [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:key];
     [self updateCaptureStrip];
-}
-- (void)radiusChanged:(UISlider *)slider {
-    [[NSUserDefaults standardUserDefaults] setDouble:slider.value forKey:@"ArcGestureRadius"];
-    UILabel *l = [slider.superview viewWithTag:50];
-    l.text = [NSString stringWithFormat:@"弧形半径 %.0f", slider.value];
 }
 
 
