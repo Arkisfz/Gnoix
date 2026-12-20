@@ -448,7 +448,7 @@ static const CGFloat AGDesktopExtra = 40.0; // beyond radius+this = desktop
         UIView *icon = [[UIView alloc] initWithFrame:CGRectMake(
             c.x - size / 2, c.y - size / 2, size, size)];
         icon.layer.cornerRadius = size * 0.24;
-        icon.layer.cornerCurve = kCACornerCurveContinuous;
+        icon.layer.cornerCurve = @"continuous";
         icon.clipsToBounds = YES;
         icon.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
         icon.alpha = 0;
