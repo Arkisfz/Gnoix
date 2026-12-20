@@ -228,7 +228,7 @@ static const CGFloat AGIconSize = 56.0;
     // No "desktop" text.
     CGFloat dir = AGRightEdge() ? -1 : 1;
     CGFloat rr = AGArcRadiusValue() + 38.0;
-    CGFloat alpha = self.desktopHighlighted ? 0.9 : 0.35;
+    CGFloat alpha = self.desktopHighlighted ? 0.6 : 0.18;
     CGFloat dotR = self.desktopHighlighted ? 3.0 : 2.0;
     CGContextSetFillColorWithColor(ctx,
         [[UIColor systemYellowColor] colorWithAlphaComponent:alpha].CGColor);
