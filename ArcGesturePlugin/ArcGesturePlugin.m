@@ -134,13 +134,33 @@ static BOOL AGQuarterZone(void) {
 static BOOL AGShowNames(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ArcGestureShowNames"]; }
 static CGFloat AGRadius(void) {
     double v = [[NSUserDefaults standardUserDefaults] doubleForKey:@"ArcGestureRadius"];
-    return v >= 140 && v <= 260 ? (CGFloat)v : 190.0;
+    return v >= 120 && v <= 260 ? (CGFloat)v : 150.0;
+}
+
+// Diagnostic log (Zoe asked for it 2026-12-20): Documents/ArcGesture.log,
+// bounded, so a failed swipe can be read back instead of guessed from video.
+static void AGLog(NSString *fmt, ...) {
+    va_list args; va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSString *dir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *path = [dir stringByAppendingPathComponent:@"ArcGesture.log"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if ([attrs fileSize] > 65536) [fm removeItemAtPath:path error:nil];
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
+        [NSDate date], msg];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) { [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
+    [fh seekToEndOfFile];
+    [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [fh closeFile];
 }
 
 #pragma mark - Arc overlay
 
 static CGFloat AGArcRadiusValue(void) { return AGRadius(); }
-static const CGFloat AGDesktopExtra = 52.0; // beyond radius+this = desktop
+static const CGFloat AGDesktopExtra = 40.0; // beyond radius+this = desktop
 static const CGFloat AGIconSize = 56.0;
 
 @interface AGArcOverlayView : UIView
@@ -168,7 +188,7 @@ static const CGFloat AGIconSize = 56.0;
     // boundary, outside the icons so nothing cuts through them.
     // No "desktop" text.
     CGFloat dir = AGRightEdge() ? -1 : 1;
-    CGFloat rr = AGArcRadiusValue() + 46.0;
+    CGFloat rr = AGArcRadiusValue() + 38.0;
     CGFloat alpha = self.desktopHighlighted ? 0.9 : 0.35;
     CGFloat dotR = self.desktopHighlighted ? 3.0 : 2.0;
     CGContextSetFillColorWithColor(ctx,
@@ -179,6 +199,30 @@ static const CGFloat AGIconSize = 56.0;
         CGContextFillEllipseInRect(ctx, CGRectMake(x - dotR, y - dotR, dotR * 2, dotR * 2));
     }
 }
+@end
+
+// Capture window: touches on a fully transparent layer are routed by
+// BackBoard straight to the guest process and the host never sees them
+// (documented in Gnoix's own edge-capture code). A nearly invisible
+// strip (alpha 0.004) above the guest makes the host receive the edge
+// touch. Everything outside the strip / arc / panel passes through.
+@interface AGCaptureWindow : UIWindow
+@end
+@implementation AGCaptureWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    for (UIView *sub in self.subviews.reverseObjectEnumerator) {
+        if (sub.tag >= 99902 && !sub.hidden && CGRectContainsPoint(sub.frame, point)) {
+            return [super hitTest:point withEvent:event];
+        }
+    }
+    for (UIView *sub in self.subviews) {
+        if (sub.tag == 99901 && !sub.hidden && CGRectContainsPoint(sub.frame, point)) {
+            return sub;
+        }
+    }
+    return nil;
+}
+- (BOOL)canBecomeKeyWindow { return NO; }
 @end
 
 #pragma mark - Plugin core (class name must be LCSwitcher for Gnoix)
@@ -202,10 +246,9 @@ static const CGFloat AGIconSize = 56.0;
 @property (nonatomic, assign) BOOL holdArmed; // held icon 0.5s: release closes
 @property (nonatomic, assign) CGPoint lastPoint;
 @property (nonatomic, strong) UIView *panel;
-@property (nonatomic, weak) UITouch *funnelTouch;
-@property (nonatomic, assign) CGPoint funnelBegan;
-@property (nonatomic, assign) BOOL funnelActive;
-- (void)funnelEvent:(UIEvent *)event;
+@property (nonatomic, strong) AGCaptureWindow *captureWindow;
+@property (nonatomic, strong) UIView *captureStrip;
+- (void)updateCaptureStrip;
 @end
 
 @implementation LCSwitcher
@@ -218,16 +261,6 @@ static const CGFloat AGIconSize = 56.0;
 }
 
 + (void)setupIfNeeded {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        // Guest-app touches are forwarded to the guest scene before a
-        // host-window gesture recognizer can see them (Zoe: the swipe
-        // gets eaten by the app). Observe at UIApplication sendEvent:,
-        // which Gnoix itself uses to sense touches in guest apps.
-        Method orig = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
-        Method swiz = class_getInstanceMethod([UIApplication class], @selector(ag_sendEvent:));
-        if (orig && swiz) method_exchangeImplementations(orig, swiz);
-    });
     [[LCSwitcher sharedManager] installWithRetry:0];
 }
 
@@ -243,6 +276,7 @@ static const CGFloat AGIconSize = 56.0;
 }
 
 - (UIWindow *)keyWindow {
+    if (self.captureWindow) return self.captureWindow;
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
         for (UIWindow *w in [(UIWindowScene *)scene windows]) {
@@ -257,18 +291,56 @@ static const CGFloat AGIconSize = 56.0;
 }
 
 - (void)installWithRetry:(NSInteger)attempt {
-    UIWindow *window = [self keyWindow];
-    if (!window) {
+    if (self.captureWindow) { [self updateCaptureStrip]; return; }
+    UIWindowScene *scene = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if ([sc isKindOfClass:[UIWindowScene class]] &&
+            sc.activationState == UISceneActivationStateForegroundActive) {
+            scene = (UIWindowScene *)sc; break;
+        }
+    }
+    if (!scene) {
         if (attempt < 40) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ [self installWithRetry:attempt + 1]; });
         }
         return;
     }
-    // No window pan recognizer: guest apps eat it, and keeping both it
-    // and the sendEvent funnel would fire the arc twice on host pages.
-    // The funnel is the single touch path for both layers.
-    self.installedWindow = window;
+    AGCaptureWindow *win = [[AGCaptureWindow alloc] initWithWindowScene:scene];
+    win.frame = scene.coordinateSpace.bounds;
+    win.windowLevel = UIWindowLevelNormal + 2;
+    win.backgroundColor = UIColor.clearColor;
+    UIView *strip = [[UIView alloc] init];
+    strip.tag = 99901;
+    strip.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.004];
+    strip.userInteractionEnabled = YES;
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handlePan:)];
+    pan.delegate = self;
+    pan.cancelsTouchesInView = NO;
+    pan.delaysTouchesBegan = NO;
+    pan.maximumNumberOfTouches = 1;
+    [strip addGestureRecognizer:pan];
+    [win addSubview:strip];
+    win.hidden = NO;
+    self.captureWindow = win;
+    self.captureStrip = strip;
+    [self updateCaptureStrip];
+    AGLog(@"capture window installed frame=%@ radius=%.0f",
+          NSStringFromCGRect(win.frame), AGRadius());
+}
+
+- (void)updateCaptureStrip {
+    if (!self.captureWindow || !self.captureStrip) return;
+    CGRect b = self.captureWindow.bounds;
+    CGFloat frac = AGQuarterZone() ? 0.75 : (2.0 / 3.0);
+    CGFloat w = 18.0;
+    CGFloat x = AGRightEdge() ? b.size.width - w : 0;
+    self.captureStrip.frame = CGRectMake(x, b.size.height * frac, w,
+                                         b.size.height * (1.0 - frac));
+    [self.captureWindow bringSubviewToFront:self.captureStrip];
+    if (self.overlay) [self.captureWindow bringSubviewToFront:self.overlay];
+    if (self.panel) [self.captureWindow bringSubviewToFront:self.panel];
 }
 
 #pragma mark Gesture gating: left physical edge, lower 1/4 default (left-handed)
@@ -304,6 +376,7 @@ static const CGFloat AGIconSize = 56.0;
     [self hideArc];
     self.tasks = AGRunningTasks();
     AGArcOverlayView *overlay = [[AGArcOverlayView alloc] initWithFrame:window.bounds];
+    overlay.tag = 99902;
     overlay.centerPoint = self.startPoint;
     [window addSubview:overlay];
     self.overlay = overlay;
@@ -454,6 +527,7 @@ static const CGFloat AGIconSize = 56.0;
     if (!window || self.panel) return;
     [self.holdTimer invalidate]; [self.stillTimer invalidate];
     UIView *dim = [[UIView alloc] initWithFrame:window.bounds];
+    dim.tag = 99903;
     dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
     [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(panelDimTapped:)]];
     CGFloat w = MIN(320, window.bounds.size.width - 48);
@@ -526,6 +600,7 @@ static const CGFloat AGIconSize = 56.0;
     UIWindow *window = [self keyWindow];
     [self.panel removeFromSuperview]; self.panel = nil;
     UIView *dim = [[UIView alloc] initWithFrame:window.bounds];
+    dim.tag = 99903;
     dim.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
     [dim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(panelDimTapped:)]];
     CGFloat w = MIN(320, window.bounds.size.width - 48);
@@ -552,7 +627,7 @@ static const CGFloat AGIconSize = 56.0;
     rl.textColor = UIColor.whiteColor; rl.font = [UIFont systemFontOfSize:15]; rl.tag = 50;
     [card addSubview:rl];
     UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(18, 228, w - 36, 32)];
-    slider.minimumValue = 140; slider.maximumValue = 260; slider.value = AGRadius();
+    slider.minimumValue = 120; slider.maximumValue = 260; slider.value = AGRadius();
     [slider addTarget:self action:@selector(radiusChanged:) forControlEvents:UIControlEventValueChanged];
     [card addSubview:slider];
     UIButton *done = [self panelButton:@"完成" tag:0];
@@ -565,6 +640,7 @@ static const CGFloat AGIconSize = 56.0;
 - (void)settingSwitchChanged:(UISwitch *)sw {
     NSString *key = @[@"ArcGestureRightEdge", @"ArcGestureQuarterZone", @"ArcGestureShowNames"][sw.tag];
     [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:key];
+    [self updateCaptureStrip];
 }
 - (void)radiusChanged:(UISlider *)slider {
     [[NSUserDefaults standardUserDefaults] setDouble:slider.value forKey:@"ArcGestureRadius"];
@@ -573,86 +649,16 @@ static const CGFloat AGIconSize = 56.0;
 }
 
 
-#pragma mark sendEvent funnel (guest apps eat window recognizers)
-
-- (void)funnelEvent:(UIEvent *)event {
-    if (event.type != UIEventTypeTouches) return;
-    CGSize screen = UIScreen.mainScreen.bounds.size;
-    for (UITouch *touch in event.allTouches) {
-        CGPoint p = [touch locationInView:nil];
-        switch (touch.phase) {
-            case UITouchPhaseBegan: {
-                if (self.panel || self.funnelTouch) break;
-                BOOL edge = AGRightEdge() ? (p.x >= screen.width - 24.0) : (p.x <= 24.0);
-                CGFloat frac = AGQuarterZone() ? 0.75 : (2.0 / 3.0);
-                if (!edge || p.y < screen.height * frac) break;
-                self.funnelTouch = touch;
-                self.funnelBegan = p;
-                self.funnelActive = NO;
-                break;
-            }
-            case UITouchPhaseMoved: {
-                if (touch != self.funnelTouch) break;
-                if (!self.funnelActive) {
-                    CGFloat dx = AGRightEdge() ? (self.funnelBegan.x - p.x)
-                                               : (p.x - self.funnelBegan.x);
-                    CGFloat dy = fabs(p.y - self.funnelBegan.y);
-                    if (dx < 18.0 || dy > dx) break;
-                    UIWindow *window = [self keyWindow];
-                    if (!window) break;
-                    self.funnelActive = YES;
-                    self.startPoint = CGPointMake(AGRightEdge() ? screen.width : 0,
-                                                  self.funnelBegan.y);
-                    self.lastPoint = p;
-                    [self showArcInWindow:window];
-                    [self updateHighlightForPoint:p];
-                    [self armStillTimer];
-                } else {
-                    if (hypot(p.x - self.lastPoint.x, p.y - self.lastPoint.y) > 8) {
-                        self.lastPoint = p;
-                        [self armStillTimer];
-                    }
-                    [self updateHighlightForPoint:p];
-                }
-                break;
-            }
-            case UITouchPhaseEnded: {
-                if (touch != self.funnelTouch) break;
-                BOOL wasActive = self.funnelActive;
-                self.funnelTouch = nil;
-                self.funnelActive = NO;
-                if (!wasActive || self.panel) break;
-                [self updateHighlightForPoint:p];
-                BOOL desktop = self.desktopHighlighted;
-                BOOL close = self.holdArmed;
-                NSInteger idx = self.highlightedIndex;
-                NSDictionary *task = (idx >= 0 && idx < (NSInteger)self.tasks.count)
-                    ? self.tasks[idx] : nil;
-                [self hideArc];
-                if (desktop) AGGoDesktop();
-                else if (task && close) AGTerminateTask(task);
-                else if (task) AGSwitchToTask(task);
-                break;
-            }
-            case UITouchPhaseCancelled: {
-                if (touch != self.funnelTouch) break;
-                self.funnelTouch = nil;
-                self.funnelActive = NO;
-                if (!self.panel) [self hideArc];
-                break;
-            }
-            default: break;
-        }
-    }
-}
-
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
     UIWindow *window = pan.view.window ?: [self keyWindow];
     if (!window) return;
     CGPoint p = [pan locationInView:window];
     switch (pan.state) {
         case UIGestureRecognizerStateBegan: {
-            self.startPoint = CGPointMake(AGRightEdge() ? window.bounds.size.width : 0, p.y);
+            CGFloat reach = AGArcRadiusValue() * sin(1.05) + 40;
+            CGFloat cy = MIN(MAX(p.y, reach), window.bounds.size.height - reach);
+            self.startPoint = CGPointMake(AGRightEdge() ? window.bounds.size.width : 0, cy);
+            AGLog(@"pan began p=(%.0f,%.0f) centreY=%.0f", p.x, p.y, cy);
             self.lastPoint = p;
             [self showArcInWindow:window];
             [self updateHighlightForPoint:p];
@@ -667,6 +673,8 @@ static const CGFloat AGIconSize = 56.0;
             [self updateHighlightForPoint:p];
             break;
         case UIGestureRecognizerStateEnded: {
+            AGLog(@"pan ended p=(%.0f,%.0f) idx=%ld desktop=%d",
+                  p.x, p.y, (long)self.highlightedIndex, self.desktopHighlighted);
             if (self.panel) break; // expanded list stays for tapping
             BOOL desktop = self.desktopHighlighted;
             BOOL close = self.holdArmed;
@@ -689,18 +697,6 @@ static const CGFloat AGIconSize = 56.0;
     }
 }
 
-@end
-
-@interface UIApplication (ArcGesture)
-- (void)ag_sendEvent:(UIEvent *)event;
-@end
-
-@implementation UIApplication (ArcGesture)
-- (void)ag_sendEvent:(UIEvent *)event {
-    // Observe only; original delivery (now under this selector) always runs.
-    [[LCSwitcher sharedManager] funnelEvent:event];
-    [self ag_sendEvent:event];
-}
 @end
 
 #pragma mark - Constructor
