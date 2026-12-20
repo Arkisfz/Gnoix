@@ -67,6 +67,45 @@ static UIImage *AGSnapshot(NSString *uuid) {
     return [img isKindOfClass:[UIImage class]] ? img : nil;
 }
 
+// Real app icon, not a scene snapshot (a light page snapshots as a
+// white circle). LC/Gnoix export LCAppIconLight.png into the app
+// folder; fall back to the bundle icon named in Info.plist.
+static UIImage *AGAppIcon(NSDictionary *task) {
+    NSString *folder = task[@"folder"];
+    if (![folder isKindOfClass:[NSString class]] || !folder.length) return nil;
+    UIImage *img = [UIImage imageWithContentsOfFile:
+        [folder stringByAppendingPathComponent:@"LCAppIconLight.png"]];
+    if (img) return img;
+    img = [UIImage imageWithContentsOfFile:
+        [folder stringByAppendingPathComponent:@"LCAppIconDark.png"]];
+    if (img) return img;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:
+        [folder stringByAppendingPathComponent:@"Info.plist"]];
+    NSDictionary *icons = info[@"CFBundleIcons"] ?: info[@"CFBundleIcons~ipad"];
+    NSDictionary *primary = [icons isKindOfClass:[NSDictionary class]]
+        ? icons[@"CFBundlePrimaryIcon"] : nil;
+    NSMutableArray *names = [NSMutableArray array];
+    if ([primary[@"CFBundleIconName"] isKindOfClass:[NSString class]])
+        [names addObject:primary[@"CFBundleIconName"]];
+    if ([primary[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]])
+        [names addObjectsFromArray:[primary[@"CFBundleIconFiles"] reverseObjectEnumerator].allObjects];
+    [names addObjectsFromArray:@[@"AppIcon60x60", @"AppIcon", @"Icon"]];
+    NSBundle *bundle = [NSBundle bundleWithPath:folder];
+    for (NSString *name in names) {
+        if (![name isKindOfClass:[NSString class]] || !name.length) continue;
+        @try {
+            img = [UIImage imageNamed:name inBundle:bundle compatibleWithTraitCollection:nil];
+        } @catch (NSException *ex) { img = nil; }
+        if (img) return img;
+        for (NSString *suffix in @[@"@3x.png", @"@2x.png", @".png"]) {
+            img = [UIImage imageWithContentsOfFile:[folder stringByAppendingPathComponent:
+                [name.stringByDeletingPathExtension stringByAppendingString:suffix]]];
+            if (img) return img;
+        }
+    }
+    return nil;
+}
+
 static void AGSwitchToTask(NSDictionary *task) {
     id bridge = AGBridge();
     if (!bridge) return;
@@ -392,7 +431,7 @@ static const CGFloat AGIconSize = 56.0;
         icon.backgroundColor = [UIColor colorWithWhite:0.18 alpha:0.92];
         icon.layer.borderWidth = 1.0;
         icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
-        UIImage *snap = AGSnapshot(task[@"container"] ?: task[@"token"]);
+        UIImage *snap = AGAppIcon(task);
         if (snap) {
             UIImageView *iv = [[UIImageView alloc] initWithImage:snap];
             iv.frame = icon.bounds;
